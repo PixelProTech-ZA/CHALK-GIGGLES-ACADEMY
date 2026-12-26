@@ -598,7 +598,10 @@ async function backend(path,payload){
   }catch(e){if(e.name==='AbortError')throw new Error('The teacher took too long to answer.');throw e}
   finally{clearTimeout(to)}
 }
-async function health(){if(!S.worker)return setConn(false,'Backend: not connected');try{const j=await backend('/api/health');setConn(true,'Backend: connected'+(j.model?' · '+j.model:''))}catch{setConn(false,'Backend: unreachable')}}
+async function health(tries=3){if(!S.worker)return setConn(false,'Backend: not connected');
+  for(let n=1;n<=tries;n++){try{const j=await backend('/api/health');return setConn(true,'Backend: connected'+(j.model?' · '+j.model:''))}catch{if(n<tries)await new Promise(r=>setTimeout(r,1500*n))}}
+  setConn(false,'Backend: unreachable')}
+addEventListener('online',()=>health());
 
 async function ask(message,mode,extra={}){
   if(S.busy)return false;
@@ -614,7 +617,7 @@ async function ask(message,mode,extra={}){
   try{
     const payload={grade:S.grade,subject:S.subject,topic:S.topic,pace:S.pace,mode,message,history:S.history.slice(-6),...extra};
     const raw=await backend('/api/teach',payload);
-    const L=validate(raw);
+    const L=validate(raw);setConn(true,'Backend: connected');
     S.history.push({role:'user',content:message},{role:'assistant',content:L.spoken_text+' '+L.board_actions.filter(a=>a.type==='write').map(a=>a.content).join('; ')});
     S.last={message,mode,extra};
     if(L.question){S.question=L.question}

@@ -162,6 +162,10 @@ export default {
   async fetch(req, env) {
     const cors = corsHeaders(req, env);
     const url = new URL(req.url);
+    // Refuse other websites and originless scripts on the paid route.
+    if (url.pathname === '/api/teach' && env.ALLOWED_ORIGIN && env.ALLOWED_ORIGIN !== '*' && req.headers.get('Origin') !== env.ALLOWED_ORIGIN) {
+      return json({ error: 'This site is not allowed to use the teacher.' }, 403, cors);
+    }
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
 
     if (url.pathname === '/api/health' && req.method === 'GET') {
@@ -190,7 +194,8 @@ export default {
     const ctl = new AbortController();
     const to = setTimeout(() => ctl.abort(), 28000);
     try {
-      const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      let model = env.OPENROUTER_MODEL;
+      const callAI = (msgs, temperature) => fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
         headers: {
           'Authorization': 'Bearer ' + env.OPENROUTER_API_KEY,
@@ -198,16 +203,20 @@ export default {
           'HTTP-Referer': env.SITE_URL || 'https://pixelprotechsolutions.co.za',
           'X-Title': 'Chalk & Giggles Academy',
         },
-        body: JSON.stringify({
-          model: env.OPENROUTER_MODEL,
-          messages,
-          temperature: body.mode === 'check' ? 0.2 : 0.5,
-          max_tokens: 1800,
-          response_format: { type: 'json_object' },
-        }),
+        body: JSON.stringify({ model, messages: msgs, temperature, max_tokens: 1800, response_format: { type: 'json_object' } }),
         signal: ctl.signal,
       });
+      let r = await callAI(messages, body.mode === 'check' ? 0.2 : 0.5);
+      if (r.status === 402) {
+        const info = await r.clone().json().catch(() => ({}));
+        console.log('OpenRouter 402:', info?.error?.metadata?.limit_source, info?.error?.message);
+        if (env.FALLBACK_MODEL) {
+          model = env.FALLBACK_MODEL;
+          r = await callAI(messages, body.mode === 'check' ? 0.2 : 0.5);
+        }
+      }
       if (!r.ok) {
+        if (r.status === 402) return json({ error: 'The AI account is out of credit or over its spending limit. Please tell the administrator.' }, 503, cors);
         const status = r.status === 429 ? 429 : 502;
         return json({ error: r.status === 429 ? 'The AI provider is busy. Try again shortly.' : 'The AI provider returned an error (' + r.status + ').' }, status, cors);
       }
@@ -217,12 +226,7 @@ export default {
       try { lesson = sanitizeLesson(parseModelJson(text), body.mode); }
       catch (e) {
         // one retry nudging for strict JSON
-        const r2 = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-          method: 'POST',
-          headers: { 'Authorization': 'Bearer ' + env.OPENROUTER_API_KEY, 'Content-Type': 'application/json', 'HTTP-Referer': env.SITE_URL || 'https://pixelprotechsolutions.co.za', 'X-Title': 'Chalk & Giggles Academy' },
-          body: JSON.stringify({ model: env.OPENROUTER_MODEL, messages: [...messages, { role: 'assistant', content: String(text || '').slice(0, 3000) }, { role: 'user', content: 'That was not valid for the required JSON schema (' + e.message + '). Reply again with ONLY the corrected JSON object.' }], temperature: 0.1, max_tokens: 1800, response_format: { type: 'json_object' } }),
-          signal: ctl.signal,
-        });
+        const r2 = await callAI([...messages, { role: 'assistant', content: String(text || '').slice(0, 3000) }, { role: 'user', content: 'That was not valid for the required JSON schema (' + e.message + '). Reply again with ONLY the corrected JSON object.' }], 0.1);
         if (!r2.ok) return json({ error: 'The teacher could not format that lesson. Please try again.' }, 502, cors);
         const d2 = await r2.json();
         try { lesson = sanitizeLesson(parseModelJson(d2?.choices?.[0]?.message?.content), body.mode); }
